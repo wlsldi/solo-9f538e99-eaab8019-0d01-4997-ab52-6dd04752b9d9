@@ -20,8 +20,11 @@
   <form method="post" action="/drill/start" class="inline">
     <button type="submit" class="btn btn-primary">开始新一轮演练</button>
   </form>
-  {% if snapshot and snapshot.is_active %}
-  <span class="hint">新一轮演练会先结束当前这一轮（结束其会话）。</span>
+  {% if snapshot and (snapshot.is_active or snapshot.is_cleaning) %}
+  <span class="hint">
+    {% if snapshot.is_cleaning %}上一轮正在清理中，确认会话退出后才能开始新一轮。
+    {% else %}已有进行中的演练，请先解除阻塞或结束本轮，再开始新一轮。{% endif %}
+  </span>
   {% endif %}
 </section>
 
@@ -33,13 +36,26 @@
          data-status="{{ s.status }}">
   <div class="panel-head">
     <h2>第 {{ s.round }} 轮 <span class="mono small">#{{ s.id[:8] }}</span></h2>
-    <span class="status status-{{ s.status }}" id="status-badge">{{ s.status }}</span>
+    <span class="status status-{{ s.status }}" id="status-badge">{{ s.status_label }}</span>
   </div>
   <p class="meta">
     创建时间 <span class="mono">{{ s.created_at }}</span>
+    · 保留至 <span class="mono">{{ s.expires_at }}</span>（TTL {{ s.ttl_seconds }} 秒）
     {% if s.ended_at %} · 结束时间 <span class="mono">{{ s.ended_at }}</span>{% endif %}
     {% if s.ended_reason %} · {{ s.ended_reason }}{% endif %}
   </p>
+  {% if s.is_cleaning %}
+  <div class="banner banner-warn" role="status">
+    清理中：本轮已到期，后台正在结束本演练的数据库会话；在 PostgreSQL 确认两个会话都退出前，
+    不能开始新一轮，也不再接受解除请求。
+  </div>
+  {% endif %}
+  {% if s.is_timed_out %}
+  <div class="banner banner-error" role="status">
+    已超时：本轮在保留时长内未受理解除，已自动结束。受阻 UPDATE 已回滚，演练行的值保持不变，
+    不再接受解除请求。
+  </div>
+  {% endif %}
   {% if s.db_error %}<div class="banner banner-error">数据库读取异常：{{ s.db_error }}</div>{% endif %}
   {% if not s.holder_identity_matches and s.holder %}
   <div class="banner banner-warn">当前 PID {{ s.identity.holder.pid }} 已被其他会话复用（backend_start 不一致），不视为本演练的持锁会话。</div>
@@ -125,6 +141,10 @@
       <input type="hidden" name="token" value="{{ token }}">
       <button type="submit" class="btn btn-danger">解除本次阻塞（仅终止本演练的持锁会话）</button>
     </form>
+    {% elif s.is_cleaning %}
+      <span class="hint">清理中：请等待后台确认两个数据库会话退出。</span>
+    {% elif s.is_timed_out %}
+      <span class="hint">本轮已超时自动结束（已超时），解除请求会被拒绝。</span>
     {% elif s.status in ('recovered', 'not_recovered') %}
       <span class="hint">本轮已执行过解锁，不再重复终止会话。</span>
     {% elif s.is_active %}
@@ -177,7 +197,7 @@
         <td class="mono">{{ r.created_at }}</td>
         <td class="mono">{{ r.identity.holder.pid or '—' }}</td>
         <td class="mono">{{ r.identity.waiter.pid or '—' }}</td>
-        <td><span class="status status-{{ r.status }}">{{ r.status }}</span></td>
+        <td><span class="status status-{{ r.status }}">{{ r.status_label }}</span></td>
         <td>{% if r.release_result %}{{ '已恢复' if r.release_result.recovered else '未恢复' }}{% else %}—{% endif %}</td>
         <td><a href="/drill/{{ r.id }}">查看</a></td>
       </tr>

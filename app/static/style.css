@@ -80,6 +80,8 @@ main { padding: 20px 28px 60px; max-width: 1180px; margin: 0 auto; }
 }
 .status-blocked { border-color: var(--warn); color: var(--warn); }
 .status-releasing { border-color: var(--accent); color: var(--accent); }
+.status-cleaning { border-color: var(--warn); color: var(--warn); background: #2c2410; }
+.status-timed_out { border-color: var(--bad); color: var(--bad); }
 .status-recovered { border-color: var(--ok); color: var(--ok); }
 .status-not_recovered { border-color: var(--bad); color: var(--bad); }
 .status-ended, .status-error { color: var(--muted); }

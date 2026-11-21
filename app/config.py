@@ -39,6 +39,8 @@ class Settings:
     refused_wait_seconds: float
     # Abandoned active drills are cleaned up after this many seconds.
     drill_ttl_seconds: float
+    # How often the background reaper scans for expired drills.
+    cleanup_interval_seconds: float
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -52,6 +54,7 @@ class Settings:
             release_wait_seconds=_float_env("RELEASE_WAIT_SECONDS", 10.0),
             refused_wait_seconds=_float_env("REFUSED_WAIT_SECONDS", 2.0),
             drill_ttl_seconds=_float_env("DRILL_TTL_SECONDS", 1800.0),
+            cleanup_interval_seconds=_float_env("CLEANUP_INTERVAL_SECONDS", 1.0),
         )
 
 

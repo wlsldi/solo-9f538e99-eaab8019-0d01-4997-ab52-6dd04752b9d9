@@ -6,7 +6,9 @@
 
   const drillId = panel.dataset.drillId;
   const initialStatus = panel.dataset.status;
-  const TERMINAL = ["recovered", "not_recovered", "ended", "error"];
+  // "cleaning" is intentionally not terminal: the page keeps polling until the
+  // reaper reaches the final "timed_out"/"recovered"/"not_recovered" state.
+  const TERMINAL = ["recovered", "not_recovered", "ended", "error", "timed_out"];
   let stopped = TERMINAL.includes(initialStatus);
 
   function setText(id, text) {
@@ -55,7 +57,7 @@
     const badge = document.getElementById("status-badge");
     if (badge) {
       badge.className = "status status-" + drill.status;
-      badge.textContent = drill.status;
+      badge.textContent = drill.status_label || drill.status;
     }
   }
 

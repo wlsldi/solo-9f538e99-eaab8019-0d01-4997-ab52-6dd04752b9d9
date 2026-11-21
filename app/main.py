@@ -57,6 +57,8 @@ async def lifespan(_app: FastAPI):
                 logger.info("terminated %s orphaned drill session(s)", len(rows))
     except Exception:
         logger.exception("could not clean up orphaned drill sessions")
+    # Expire rounds automatically even while nobody has the page open.
+    store.start_reaper()
     try:
         yield
     finally:
@@ -125,7 +127,7 @@ async def start_drill(request: Request) -> HTMLResponse:
     try:
         drill = store.start()
     except DrillError as exc:
-        return _render(request, error=f"未能开始演练：{exc}", status_code=409)
+        return _render(request, error=f"未能开始演练：{exc}", status_code=exc.status_code)
     return RedirectResponse(url=f"/drill/{drill.id}", status_code=303)
 
 

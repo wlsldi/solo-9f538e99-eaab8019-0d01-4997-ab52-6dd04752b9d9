@@ -39,8 +39,34 @@ from .db import DRILL_ROW_ID, connect
 logger = logging.getLogger("lockdrill")
 
 ACTIVE_STATES = {"starting", "blocked", "releasing"}
+# "cleaning" means the round has expired and the background reaper is ending
+# its PostgreSQL sessions; no new operation (release/end/start) is accepted.
+CLEANING_STATE = "cleaning"
+# Auto-ended by the reaper because DRILL_TTL_SECONDS elapsed without a release.
+TIMED_OUT_STATE = "timed_out"
+TERMINAL_STATES = {"recovered", "not_recovered", "ended", "error", TIMED_OUT_STATE}
 RELEASE_STATES = {"recovered", "not_recovered"}
 HISTORY_LIMIT = 20
+
+# Test-only synchronisation hooks. ``None`` in production, so the waiter's
+# commit path has zero behaviour change. Tests replace these through the
+# module object the waiter thread actually imports, avoiding frozen-settings
+# and module-reload identity pitfalls.
+waiter_commit_gate: threading.Event | None = None
+waiter_commit_delay_seconds: float = 0.0
+
+# Chinese labels shown on the page; the wire status stays the stable English key.
+STATUS_LABELS = {
+    "starting": "启动中",
+    "blocked": "阻塞中",
+    "releasing": "解除中",
+    CLEANING_STATE: "清理中",
+    "recovered": "已恢复",
+    "not_recovered": "未恢复",
+    "ended": "已结束",
+    "error": "异常",
+    TIMED_OUT_STATE: "已超时",
+}
 
 
 class DrillError(Exception):
@@ -58,6 +84,12 @@ class DrillTokenMismatch(DrillError):
 
 
 class DrillNotReleasable(DrillError):
+    status_code = 409
+
+
+class DrillCleaning(DrillError):
+    """A round is being cleaned up; starting/operating now would collide."""
+
     status_code = 409
 
 
@@ -109,6 +141,9 @@ class Drill:
         self.waiter_setup_error: str | None = None
 
         self.release_result: dict[str, Any] | None = None
+        # Set as soon as a release request is accepted, before the verdict
+        # exists. The reaper must never terminate sessions while this is set.
+        self.release_in_progress = False
         self.ending = False
         self.lock = threading.Lock()
 
@@ -130,6 +165,9 @@ class Drill:
     def is_active(self) -> bool:
         return self.status in ACTIVE_STATES
 
+    def is_terminal(self) -> bool:
+        return self.status in TERMINAL_STATES
+
     def age_seconds(self) -> float:
         return (utcnow() - self.created_at).total_seconds()
 
@@ -149,6 +187,10 @@ class DrillStore:
         self._active_id: str | None = None
         self._round = 0
         self._stopping = False
+        # Background reaper: expires rounds even when nobody visits the page.
+        self._reaper_thread: threading.Thread | None = None
+        self._reaper_stop = threading.Event()
+        self._cleanup_interval = settings.cleanup_interval_seconds
 
     # -- registry --------------------------------------------------------
     def get(self, drill_id: str) -> Drill | None:
@@ -168,6 +210,19 @@ class DrillStore:
             if self._active_id is None:
                 return None
             return self._drills.get(self._active_id)
+
+    def occupied_round(self) -> Drill | None:
+        """The round (if any) that blocks starting a new one.
+
+        Independent of ``_active_id``: a round still cleaning its PostgreSQL
+        sessions must keep blocking new rounds even after it left the active
+        slot on its way to a terminal state.
+        """
+        with self._lock:
+            for drill in reversed(self._drills.values()):
+                if drill.is_active() or drill.status == CLEANING_STATE:
+                    return drill
+        return None
 
     def recent(self, limit: int = 8) -> list[Drill]:
         with self._lock:
@@ -197,9 +252,19 @@ class DrillStore:
         with self._start_lock:
             if self._stopping:
                 raise DrillError("服务正在关闭，无法开始新的演练。")
-            previous = self.active()
-            if previous is not None and previous.is_active():
-                self._end(previous, "开始新一轮演练，上一轮已被结束")
+            previous = self.occupied_round()
+            if previous is not None:
+                if previous.status == CLEANING_STATE:
+                    raise DrillCleaning(
+                        "上一轮演练已到期，后台正在清理其数据库会话（清理中），"
+                        "确认两个会话退出后才能开始新一轮，请稍后重试。"
+                    )
+                if previous.is_active():
+                    raise DrillNotReleasable(
+                        f"已有进行中的演练（第 {previous.round} 轮，状态："
+                        f"{STATUS_LABELS.get(previous.status, previous.status)}）。"
+                        "请先解除阻塞或结束本轮，再开始新一轮。"
+                    )
             with self._lock:
                 self._round += 1
                 round_no = self._round
@@ -321,6 +386,16 @@ class DrillStore:
             if drill.release_result is not None:
                 # Idempotent: repeat submissions return the original verdict.
                 return drill.release_result
+            if drill.status == TIMED_OUT_STATE:
+                raise DrillNotReleasable(
+                    "本轮演练已超时自动结束（已超时），持锁与受阻会话均已清理，"
+                    "不再接受解除请求。"
+                )
+            if drill.status == CLEANING_STATE:
+                raise DrillCleaning(
+                    "本轮演练已到期，后台正在清理其数据库会话（清理中），"
+                    "不再接受解除请求。"
+                )
             if drill.status == "releasing":
                 raise DrillNotReleasable("该演练正在执行解锁，请等待本次操作完成。")
             if drill.status != "blocked":
@@ -328,6 +403,9 @@ class DrillStore:
                     f"当前演练状态为 {drill.status}，不会终止任何会话。"
                 )
             drill.status = "releasing"
+            # Accepted before the TTL can fire: the reaper must wait for this
+            # request's real verdict instead of killing the sessions itself.
+            drill.release_in_progress = True
 
         try:
             result = self._do_release(drill)
@@ -344,11 +422,22 @@ class DrillStore:
 
         with drill.lock:
             drill.release_result = result
-            drill.status = "recovered" if result["recovered"] else "not_recovered"
+            drill.release_in_progress = False
+            if drill.status == "releasing":
+                drill.status = (
+                    "recovered" if result["recovered"] else "not_recovered"
+                )
         # Only drop the local connection object once PostgreSQL confirms the
         # session is gone. Closing a still-live holder would release the lock
         # even when the release was explicitly refused.
         self._close_holder(drill, only_if_dead=True)
+        # If the reaper expired this round while the release was in flight, it
+        # marked the round "cleaning" and is now waiting for us: finish the
+        # session cleanup so a new round can start.
+        with drill.lock:
+            expired_mid_release = drill.status == CLEANING_STATE
+        if expired_mid_release:
+            self._advance_cleaning(drill)
         return result
 
     def _do_release(self, drill: Drill) -> dict[str, Any]:
@@ -443,6 +532,14 @@ class DrillStore:
             raise DrillTokenMismatch(
                 "页面令牌与演练会话不匹配（可能来自已结束的旧页面），未执行任何操作。"
             )
+        with drill.lock:
+            status = drill.status
+        if status == TIMED_OUT_STATE:
+            raise DrillNotReleasable("本轮演练已超时自动结束（已超时），无需再结束。")
+        if status == CLEANING_STATE:
+            raise DrillCleaning(
+                "本轮演练正在后台清理数据库会话（清理中），请等待清理完成。"
+            )
         self._end(drill, reason)
 
     def _end(self, drill: Drill, reason: str) -> None:
@@ -452,22 +549,7 @@ class DrillStore:
             drill.ending = True
         try:
             with _admin() as admin:
-                for pid, backend_start, app in (
-                    (drill.holder_pid, drill.holder_backend_start, drill.holder_app),
-                    (drill.waiter_pid, drill.waiter_backend_start, drill.waiter_app),
-                ):
-                    if pid is None or backend_start is None:
-                        continue
-                    admin.execute(
-                        """
-                        SELECT pg_terminate_backend(a.pid)
-                        FROM pg_stat_activity a
-                        WHERE a.pid = %s
-                          AND a.backend_start = %s
-                          AND a.application_name = %s
-                        """,
-                        (pid, backend_start, app),
-                    )
+                self._terminate_drill_sessions(admin, drill)
         except Exception:
             logger.exception("cleanup failed for drill %s", drill.id)
         self._release_local_holder(drill)
@@ -480,6 +562,44 @@ class DrillStore:
             drill.ended_at = utcnow()
         if self._active_id == drill.id:
             self._set_active(None)
+
+    @staticmethod
+    def _terminate_drill_sessions(
+        admin: psycopg.Connection[Any], drill: Drill
+    ) -> None:
+        """Terminate this drill's exact sessions, identified by the triple.
+
+        The waiter is terminated FIRST: if the holder were killed first, its
+        lock would release and the blocked UPDATE could execute (and commit)
+        before its session died, changing the drill row. Killing the waiter
+        first rolls that UPDATE back, so the row keeps its value.
+        """
+        for pid, backend_start, app in (
+            (drill.waiter_pid, drill.waiter_backend_start, drill.waiter_app),
+            (drill.holder_pid, drill.holder_backend_start, drill.holder_app),
+        ):
+            if pid is None or backend_start is None:
+                continue
+            admin.execute(
+                """
+                SELECT pg_terminate_backend(a.pid)
+                FROM pg_stat_activity a
+                WHERE a.pid = %s
+                  AND a.backend_start = %s
+                  AND a.application_name = %s
+                """,
+                (pid, backend_start, app),
+            )
+
+    def _sessions_gone(self, admin: psycopg.Connection[Any], drill: Drill) -> bool:
+        """True only once PostgreSQL confirms both exact sessions have exited."""
+        holder_gone = not _session_alive(
+            admin, drill.holder_pid, drill.holder_backend_start, drill.holder_app
+        )
+        waiter_gone = not _session_alive(
+            admin, drill.waiter_pid, drill.waiter_backend_start, drill.waiter_app
+        )
+        return holder_gone and waiter_gone
 
     def _close_holder(self, drill: Drill, only_if_dead: bool = False) -> None:
         """Drop the local holder connection.
@@ -522,20 +642,153 @@ class DrillStore:
             except Exception:
                 pass
 
+    # -- expiration / background reaper ---------------------------------
+    def start_reaper(self) -> None:
+        """Start the background thread that expires rounds without visitors."""
+        with self._lock:
+            if self._reaper_thread is not None and self._reaper_thread.is_alive():
+                return
+            self._reaper_stop.clear()
+            thread = threading.Thread(
+                target=self._reaper_loop,
+                name="drill-reaper",
+                daemon=True,
+            )
+            self._reaper_thread = thread
+        thread.start()
+
+    def stop_reaper(self) -> None:
+        self._reaper_stop.set()
+        thread = self._reaper_thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=5.0)
+        with self._lock:
+            self._reaper_thread = None
+
+    def _reaper_loop(self) -> None:
+        # The first scan waits one interval so freshly created rounds are not
+        # evaluated mid-setup; afterwards the loop runs at the configured pace.
+        while not self._reaper_stop.wait(self._cleanup_interval):
+            try:
+                self.cleanup_expired()
+            except Exception:
+                logger.exception("reaper scan failed; will retry next tick")
+
     def cleanup_expired(self) -> None:
+        """One reaper scan: expire due rounds and advance ongoing cleanups.
+
+        Safe to call directly (tests do); the background thread calls it on a
+        timer so rounds are handled even with no page visitors.
+        """
         with self._lock:
             drills = list(self._drills.values())
         for drill in drills:
-            if drill.is_active() and drill.age_seconds() > settings.drill_ttl_seconds:
-                self._end(drill, "演练超过保留时长，已自动结束")
+            with drill.lock:
+                status = drill.status
+                release_pending = drill.release_in_progress
+            if status == CLEANING_STATE:
+                self._advance_cleaning(drill)
+                continue
+            if not drill.is_active():
+                continue
+            if drill.age_seconds() <= settings.drill_ttl_seconds:
+                continue
+            if release_pending:
+                # A release was accepted before the TTL: keep waiting for the
+                # blocked UPDATE's real COMMIT and never terminate its sessions.
+                with drill.lock:
+                    drill.status = CLEANING_STATE
+                logger.info(
+                    "drill %s expired while a release is in flight; "
+                    "waiting for its real verdict",
+                    drill.id,
+                )
+                self._advance_cleaning(drill)
+            else:
+                # No release before expiry: the waiting UPDATE is rolled back
+                # (its session is terminated), so the drill row keeps its value.
+                with drill.lock:
+                    drill.status = CLEANING_STATE
+                logger.info("drill %s expired without release; cleaning up", drill.id)
+                self._advance_cleaning(drill)
+
+    def _advance_cleaning(self, drill: Drill) -> None:
+        """Drive one ``cleaning`` round toward its terminal state.
+
+        If a release accepted before the TTL is still running, wait for its
+        real verdict first.  Otherwise terminate both sessions and keep
+        retrying until PostgreSQL confirms both exact sessions have exited;
+        only then is a new round allowed to start.
+        """
+        with drill.lock:
+            if drill.status != CLEANING_STATE:
+                return
+            release_pending = drill.release_in_progress
+
+        if release_pending:
+            # The release thread owns the verdict; give it room to finish.
+            # Bounded wait so a stuck thread cannot block reaping forever.
+            if drill.waiter_done.wait(timeout=max(self._cleanup_interval, 1.0)):
+                with drill.lock:
+                    release_pending = drill.release_in_progress
+            if release_pending:
+                logger.info(
+                    "cleaning drill %s: release still in progress, retrying",
+                    drill.id,
+                )
+                return
+
+        try:
+            with _admin() as admin:
+                if not self._sessions_gone(admin, drill):
+                    self._terminate_drill_sessions(admin, drill)
+                    # Termination is asynchronous: re-read from PostgreSQL.
+                    if not self._sessions_gone(admin, drill):
+                        logger.info(
+                            "cleaning drill %s: sessions not confirmed gone, "
+                            "will retry",
+                            drill.id,
+                        )
+                        return
+        except Exception:
+            logger.exception("cleaning scan failed for drill %s; will retry", drill.id)
+            return
+
+        # PostgreSQL has confirmed both sessions exited: finalise locally.
+        self._release_local_holder(drill)
+        thread = drill.waiter_thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=3.0)
+        with drill.lock:
+            if drill.status != CLEANING_STATE:
+                return
+            if drill.release_result is not None:
+                # An accepted release produced the verdict before/during expiry.
+                drill.status = (
+                    "recovered"
+                    if drill.release_result.get("recovered")
+                    else "not_recovered"
+                )
+                drill.ended_reason = (
+                    "演练到期时解除已受理，按受阻更新的真实提交结果判定"
+                )
+            else:
+                # No release was accepted: the blocked UPDATE was rolled back,
+                # the row value never changed.
+                drill.status = TIMED_OUT_STATE
+                drill.ended_reason = "演练超过保留时长且未受理解除，已自动结束"
+            drill.ended_at = utcnow()
+        if self._active_id == drill.id:
+            self._set_active(None)
 
     def shutdown(self) -> None:
+        self.stop_reaper()
         with self._start_lock:
             self._stopping = True
         with self._lock:
             drills = list(self._drills.values())
         for drill in drills:
-            if drill.is_active():
+            if drill.is_active() or drill.status == CLEANING_STATE:
                 self._end(drill, "服务关闭，演练会话已结束")
 
     def reset(self, reason: str = "应用重启，演练记录已丢弃") -> None:
@@ -548,7 +801,8 @@ class DrillStore:
         with self._lock:
             drills = list(self._drills.values())
         for drill in drills:
-            self._end(drill, reason)
+            if not drill.is_terminal():
+                self._end(drill, reason)
         with self._lock:
             self._drills.clear()
             self._active_id = None
@@ -556,14 +810,24 @@ class DrillStore:
 
     # -- observation -----------------------------------------------------
     def snapshot(self, drill: Drill) -> dict[str, Any]:
+        with drill.lock:
+            status = drill.status
+            ttl_seconds = settings.drill_ttl_seconds
+            age = drill.age_seconds()
         snap: dict[str, Any] = {
             "id": drill.id,
             "round": drill.round,
-            "status": drill.status,
+            "status": status,
+            "status_label": STATUS_LABELS.get(status, status),
             "created_at": iso(drill.created_at),
             "ended_at": iso(drill.ended_at),
             "ended_reason": drill.ended_reason,
             "is_active": drill.is_active(),
+            "is_cleaning": status == CLEANING_STATE,
+            "is_timed_out": status == TIMED_OUT_STATE,
+            "ttl_seconds": ttl_seconds,
+            "age_seconds": round(age, 3),
+            "expires_at": iso(drill.created_at + dt.timedelta(seconds=ttl_seconds)),
             "identity": {
                 "holder": drill.holder_identity(),
                 "waiter": drill.waiter_identity(),
@@ -630,7 +894,6 @@ class DrillStore:
         )
         snap["can_end"] = drill.is_active()
         return snap
-
 
 # ---------------------------------------------------------------------------
 # PostgreSQL observation helpers
@@ -793,6 +1056,13 @@ def _waiter_main(drill: Drill) -> None:
                 "finished_at": iso(utcnow()),
             }
         else:
+            # Test hooks (both inert in production): hold the waiter session
+            # alive (idle-in-transaction) after the UPDATE ran but before its
+            # real COMMIT, creating a deterministic post-TTL/pre-verdict window.
+            if waiter_commit_delay_seconds > 0:
+                time.sleep(waiter_commit_delay_seconds)
+            if waiter_commit_gate is not None:
+                waiter_commit_gate.wait()
             # The real commit: this is what decides recovery.
             conn.commit()
             outcome = {
